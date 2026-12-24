@@ -1,6 +1,8 @@
 package process
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -55,6 +57,24 @@ func TestExtractProfileFromCmdLine(t *testing.T) {
 			wantID:   "",
 			wantPath: "",
 		},
+		{
+			name:     "JSON-escaped quotes with spaces before --user-data-dir",
+			cmdline:  `"C:\GPM\chrome.exe" --gpm-meta="{\"brand\": \"Chrome\", \"ver\": \"158\"}" --user-data-dir="E:\GPM\json-prof-01" --no-first-run`,
+			wantID:   "json-prof-01",
+			wantPath: `E:\GPM\json-prof-01`,
+		},
+		{
+			name:     "Valid Windows escaped trailing backslash in --user-data-dir",
+			cmdline:  `chrome.exe --user-data-dir="E:\GPM\trail_valid\\" --flag`,
+			wantID:   "trail_valid",
+			wantPath: `E:\GPM\trail_valid`,
+		},
+		{
+			name:     "Malformed single trailing backslash before closing quote fallback",
+			cmdline:  `chrome.exe --user-data-dir="E:\GPM\trail_malformed\" --flag`,
+			wantID:   "trail_malformed",
+			wantPath: `E:\GPM\trail_malformed`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -101,5 +121,42 @@ func TestProfileRouteStoreFullPathAndBasenamePriority(t *testing.T) {
 
 	cleared := store.Clear()
 	require.Equal(t, 2, cleared)
+	require.Equal(t, 0, store.Count())
+}
+
+func TestProfileRouteStoreConcurrentStress(t *testing.T) {
+	store := NewProfileRouteStore()
+	const workers = 32
+	const iters = 300
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		workerID := w
+		go func() {
+			defer wg.Done()
+			key := fmt.Sprintf(`E:\GPM\stress-prof-%02d`, workerID)
+			id := fmt.Sprintf(`stress-prof-%02d`, workerID)
+			proxy := fmt.Sprintf(`SLOT_%02d_GROUP`, workerID)
+			for i := 0; i < iters; i++ {
+				_ = store.Set(key, proxy)
+				if got, _, ok := store.Lookup(key, id); ok {
+					if got != proxy {
+						t.Errorf("worker %d got wrong proxy %q (want %q)", workerID, got, proxy)
+						return
+					}
+				}
+				if i%10 == 0 {
+					_ = store.List()
+					_ = store.Count()
+				}
+				if i%25 == 0 {
+					store.Delete(key)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	store.Clear()
 	require.Equal(t, 0, store.Count())
 }

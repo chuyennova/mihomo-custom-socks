@@ -14,6 +14,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
@@ -39,6 +40,7 @@ type Socks5 struct {
 	tlsConfig      *tls.Config
 	udpDNSCacheMu  sync.Mutex
 	udpDNSCache    map[string]socksUDPDNSCacheEntry
+	udpDNSFlight   singleflight.Group[netip.Addr]
 }
 
 type Socks5Option struct {
@@ -326,8 +328,8 @@ func (ss *Socks5) resolveUDPViaProxy(ctx context.Context, metadata *C.Metadata) 
 	dnsServer := "1.1.1.1:53"
 	if ss.option != nil && strings.TrimSpace(ss.option.UDPDNSServer) != "" {
 		dnsServer = strings.TrimSpace(ss.option.UDPDNSServer)
-		if !strings.Contains(dnsServer, ":") {
-			dnsServer = net.JoinHostPort(dnsServer, "53")
+		if _, _, err := net.SplitHostPort(dnsServer); err != nil {
+			dnsServer = net.JoinHostPort(strings.Trim(dnsServer, "[]"), "53")
 		}
 	}
 	dnsMeta := &C.Metadata{NetWork: C.TCP}
@@ -347,33 +349,58 @@ func (ss *Socks5) resolveUDPViaProxy(ctx context.Context, metadata *C.Metadata) 
 		qtypes = []uint16{dns.TypeA, dns.TypeAAAA}
 	}
 
-	var lastErr error
-	for _, qt := range qtypes {
-		ip, ttl, err := ss.queryTCPDNSViaProxy(ctx, dnsMeta, host, qt)
-		if err == nil && ip.IsValid() {
-			if ttl < 10*time.Second {
-				ttl = 10 * time.Second
-			} else if ttl > 300*time.Second {
-				ttl = 300 * time.Second
+	// Deduplicate concurrent QUIC/UDP DNS lookups for the same host under high concurrency.
+	ch := ss.udpDNSFlight.DoChan(cacheKey, func() (netip.Addr, error) {
+		var lastErr error
+		for _, qt := range qtypes {
+			ip, ttl, err := ss.queryTCPDNSViaProxy(context.Background(), dnsMeta, host, qt)
+			if err == nil && ip.IsValid() {
+				if ttl < 10*time.Second {
+					ttl = 10 * time.Second
+				} else if ttl > 300*time.Second {
+					ttl = 300 * time.Second
+				}
+				now := time.Now()
+				ss.udpDNSCacheMu.Lock()
+				if ss.udpDNSCache == nil {
+					ss.udpDNSCache = make(map[string]socksUDPDNSCacheEntry)
+				} else if len(ss.udpDNSCache) >= 1024 {
+					// Prune expired entries first to avoid wiping active cache during 24/7 load.
+					for k, e := range ss.udpDNSCache {
+						if !now.Before(e.expiresAt) {
+							delete(ss.udpDNSCache, k)
+						}
+					}
+					if len(ss.udpDNSCache) >= 1024 {
+						ss.udpDNSCache = make(map[string]socksUDPDNSCacheEntry)
+					}
+				}
+				resolvedIP := ip.Unmap()
+				ss.udpDNSCache[cacheKey] = socksUDPDNSCacheEntry{
+					ip:        resolvedIP,
+					expiresAt: now.Add(ttl),
+				}
+				ss.udpDNSCacheMu.Unlock()
+				return resolvedIP, nil
 			}
-			ss.udpDNSCacheMu.Lock()
-			if ss.udpDNSCache == nil || len(ss.udpDNSCache) >= 1024 {
-				ss.udpDNSCache = make(map[string]socksUDPDNSCacheEntry)
-			}
-			ss.udpDNSCache[cacheKey] = socksUDPDNSCacheEntry{
-				ip:        ip.Unmap(),
-				expiresAt: time.Now().Add(ttl),
-			}
-			ss.udpDNSCacheMu.Unlock()
-			metadata.DstIP = ip.Unmap()
-			return nil
+			lastErr = err
 		}
-		lastErr = err
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no DNS record for %s", host)
+		}
+		return netip.Addr{}, fmt.Errorf("udp remote dns via socks5 [%s] failed for %s: %w", ss.Name(), host, lastErr)
+	})
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return res.Err
+		}
+		metadata.DstIP = res.Val
+		return nil
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no DNS record for %s", host)
-	}
-	return fmt.Errorf("udp remote dns via socks5 [%s] failed for %s: %w", ss.Name(), host, lastErr)
 }
 
 func (ss *Socks5) queryTCPDNSViaProxy(ctx context.Context, dnsMeta *C.Metadata, host string, qtype uint16) (netip.Addr, time.Duration, error) {

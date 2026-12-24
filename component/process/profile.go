@@ -69,9 +69,89 @@ func profileBaseName(path string) string {
 	return norm
 }
 
-// tokenizeCommandLine splits a Windows/POSIX command line into argument tokens while preserving
-// quoted substrings (including paths containing spaces).
-func tokenizeCommandLine(cmdline string) []string {
+// tokenizeCommandLine splits a Windows command line into argument tokens following the Microsoft
+// CommandLineToArgvW backslash-run and quoting rules so JSON-escaped arguments (e.g.
+// --meta="{\"brand\": \"Chrome\"}") cannot desynchronize subsequent --user-data-dir/-profile flags.
+// Returns (tokens, unbalancedQuote).
+func tokenizeCommandLine(cmdline string) ([]string, bool) {
+	var tokens []string
+	var cur strings.Builder
+	inQuotes := false
+	hasToken := false
+
+	for i := 0; i < len(cmdline); {
+		ch := cmdline[i]
+		if !inQuotes && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+			if hasToken {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+			i++
+			continue
+		}
+
+		if ch == '\\' {
+			// Count consecutive backslashes to distinguish escaped quotes \" from literal paths.
+			bsCount := 0
+			for i < len(cmdline) && cmdline[i] == '\\' {
+				bsCount++
+				i++
+			}
+			if i < len(cmdline) && cmdline[i] == '"' {
+				// 2n backslashes followed by " => n backslashes + quote delimiter
+				// 2n+1 backslashes followed by " => n backslashes + literal "
+				for k := 0; k < bsCount/2; k++ {
+					cur.WriteByte('\\')
+				}
+				if bsCount%2 == 1 {
+					cur.WriteByte('"')
+					hasToken = true
+					i++
+					continue
+				}
+				// Even backslashes: let the quote delimiter toggle inQuotes
+				inQuotes = !inQuotes
+				hasToken = true
+				i++
+				continue
+			}
+			// Backslashes not followed by a quote are literal (standard Windows path separators)
+			for k := 0; k < bsCount; k++ {
+				cur.WriteByte('\\')
+			}
+			hasToken = true
+			continue
+		}
+
+		if ch == '"' {
+			// Inside quotes, "" represents a literal quote in CommandLineToArgvW
+			if inQuotes && i+1 < len(cmdline) && cmdline[i+1] == '"' {
+				cur.WriteByte('"')
+				hasToken = true
+				i += 2
+				continue
+			}
+			inQuotes = !inQuotes
+			hasToken = true
+			i++
+			continue
+		}
+
+		cur.WriteByte(ch)
+		hasToken = true
+		i++
+	}
+	if hasToken {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens, inQuotes
+}
+
+// tokenizeCommandLineRelaxed is a fallback tokenizer used only if a buggy launcher wrote a
+// malformed trailing backslash before a closing quote (e.g. --user-data-dir="E:\GPM\id\" --next),
+// which causes strict CommandLineToArgvW parsing to end with an unbalanced quote.
+func tokenizeCommandLineRelaxed(cmdline string) []string {
 	var tokens []string
 	var cur strings.Builder
 	inQuotes := false
@@ -80,14 +160,6 @@ func tokenizeCommandLine(cmdline string) []string {
 	for i := 0; i < len(cmdline); i++ {
 		ch := cmdline[i]
 		if ch == '"' {
-			// Handle escaped quote \" inside quoted arguments without mangling Windows backslashes
-			if inQuotes && i > 0 && cmdline[i-1] == '\\' {
-				// Replace preceding backslash with literal quote only if preceded by odd backslashes?
-				// For Windows paths like "E:\GPM\id\", trailing backslash precedes closing quote.
-				// Treat as closing quote to stay safe with Windows directory paths.
-				inQuotes = false
-				continue
-			}
 			inQuotes = !inQuotes
 			hasToken = true
 			continue
@@ -120,7 +192,20 @@ func ExtractProfileFromCmdLine(cmdline string) (profileID string, profilePath st
 	if strings.TrimSpace(cmdline) == "" {
 		return "", ""
 	}
-	tokens := tokenizeCommandLine(cmdline)
+	tokens, unbalanced := tokenizeCommandLine(cmdline)
+	if id, path := extractProfileFromTokens(tokens); path != "" && !unbalanced {
+		return id, path
+	}
+	if unbalanced {
+		relaxed := tokenizeCommandLineRelaxed(cmdline)
+		if id, path := extractProfileFromTokens(relaxed); path != "" {
+			return id, path
+		}
+	}
+	return extractProfileFromTokens(tokens)
+}
+
+func extractProfileFromTokens(tokens []string) (profileID string, profilePath string) {
 	if len(tokens) == 0 {
 		return "", ""
 	}

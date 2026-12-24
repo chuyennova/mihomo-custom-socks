@@ -152,12 +152,12 @@ func findSocketOwnerPID(network string, ip netip.Addr, srcPort int) (uint32, err
 		return pid, nil
 	}
 
-	// Dual-stack IPv6 UDP sockets (IPV6_V6ONLY=0) bound to [::] can emit IPv4 QUIC/HTTP3 packets.
-	// If AF_INET lookup misses, fall back to checking the AF_INET6 UDP table for [::]:srcPort.
+	// Dual-stack IPv6 UDP sockets (IPV6_V6ONLY=0) bound to [::] or ::ffff:<ipv4> can emit IPv4 QUIC/HTTP3 packets.
+	// If AF_INET lookup misses, fall back to checking the AF_INET6 UDP table with ip (matches both [::] and ::ffff:<ipv4>).
 	if network == UDP && ip.Is4() && err == ErrNotFound {
 		if buf6, err6 := getTransportTable(fn, windows.AF_INET6, class); err6 == nil {
 			s6 := newSearcher(false, false)
-			if pid6, err6 := s6.Search(buf6, netip.IPv6Unspecified(), uint16(srcPort)); err6 == nil {
+			if pid6, err6 := s6.Search(buf6, ip, uint16(srcPort)); err6 == nil {
 				return pid6, nil
 			}
 		}
@@ -408,13 +408,19 @@ type searcher struct {
 func (s *searcher) Search(b []byte, ip netip.Addr, port uint16) (uint32, error) {
 	n := int(readNativeUint32(b[:4]))
 	itemSize := s.itemSize
+	var fallbackPid uint32
+	hasFallback := false
+
 	for i := 0; i < n; i++ {
 		row := b[4+itemSize*i : 4+itemSize*(i+1)]
 
+		var tcpState uint32
 		if s.tcpState >= 0 {
-			tcpState := readNativeUint32(row[s.tcpState : s.tcpState+4])
-			// MIB_TCP_STATE_ESTAB, only check established connections for TCP
-			if tcpState != 5 {
+			tcpState = readNativeUint32(row[s.tcpState : s.tcpState+4])
+			// Prefer MIB_TCP_STATE_ESTAB (5); keep active transitional states
+			// (SYN_SENT=3, SYN_RCVD=4, FIN_WAIT1=6, CLOSE_WAIT=8) as a zero-syscall
+			// fallback for high-concurrency TUN handshakes where ESTAB lags slightly.
+			if tcpState != 5 && tcpState != 3 && tcpState != 4 && tcpState != 6 && tcpState != 8 {
 				continue
 			}
 		}
@@ -437,7 +443,16 @@ func (s *searcher) Search(b []byte, ip netip.Addr, port uint16) (uint32, error) 
 		}
 
 		pid := readNativeUint32(row[s.pid : s.pid+4])
-		return pid, nil
+		if s.tcpState < 0 || tcpState == 5 {
+			return pid, nil
+		}
+		if !hasFallback {
+			fallbackPid = pid
+			hasFallback = true
+		}
+	}
+	if hasFallback {
+		return fallbackPid, nil
 	}
 	return 0, ErrNotFound
 }

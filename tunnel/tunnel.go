@@ -662,6 +662,15 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 	}
 }
 
+func isProfileRoutingRule(rt C.RuleType) bool {
+	switch rt {
+	case C.ProcessProfileMap, C.ProcessProfile, C.ProcessProfileRegex:
+		return true
+	default:
+		return false
+	}
+}
+
 func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
 	configMux.RLock()
 	defer configMux.RUnlock()
@@ -675,6 +684,12 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 			if matched, ada := rule.Match(metadata, helper); matched {
 				adapter, ok := proxies[ada]
 				if !ok {
+					if isProfileRoutingRule(rule.RuleType()) {
+						if rej, hasRej := proxies["REJECT"]; hasRej {
+							log.Warnln("[ProfileRoute] Proxy %q not found for profile=%q; failing closed to REJECT", ada, metadata.ProcessProfile)
+							return rej, rule, nil
+						}
+					}
 					continue
 				}
 
@@ -693,6 +708,12 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 				}
 
 				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
+					if isProfileRoutingRule(rule.RuleType()) {
+						if rej, hasRej := proxies["REJECT"]; hasRej {
+							log.Warnln("[ProfileRoute] Proxy %q does not support UDP for profile=%q; failing closed to REJECT", adapter.Name(), metadata.ProcessProfile)
+							return rej, rule, nil
+						}
+					}
 					log.Debugln("%s UDP is not supported", adapter.Name())
 					continue
 				}

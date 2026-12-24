@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -247,4 +248,55 @@ func TestSocks5UDPRemoteDNSResolvesViaProxyWithoutHostDNS(t *testing.T) {
 	defer pc2.Close()
 	require.Equal(t, netip.MustParseAddr("203.0.113.77"), meta2.DstIP)
 	require.Equal(t, int32(1), dnsQueries.Load(), "second lookup must hit per-SOCKS5 DNS cache")
+
+	// 4. Singleflight deduplication under 16 concurrent QUIC streams for a brand-new host
+	const parallelStreams = 16
+	var wg sync.WaitGroup
+	wg.Add(parallelStreams)
+	errs := make(chan error, parallelStreams)
+	for i := 0; i < parallelStreams; i++ {
+		go func() {
+			defer wg.Done()
+			m := &C.Metadata{
+				NetWork: C.UDP,
+				Host:    "quic-singleflight.invalid.local",
+				DstPort: 443,
+			}
+			pconn, err := ss.ListenPacketContext(ctx, m)
+			if err != nil {
+				errs <- err
+				return
+			}
+			_ = pconn.Close()
+			if m.DstIP != netip.MustParseAddr("203.0.113.77") {
+				errs <- io.ErrUnexpectedEOF
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.LessOrEqual(t, dnsQueries.Load(), int32(3), "singleflight must collapse concurrent UDP DNS lookups for the same host")
+
+	// 5. Bare IPv6 udp-dns-server without port must normalize to [::1]:53 (not fail parsing as invalid server)
+	ssIPv6DNS, err := outbound.NewSocks5(outbound.Socks5Option{
+		Name:         "socks-udp-ipv6-dns-parse",
+		Server:       "127.0.0.1",
+		Port:         socksAddr.Port,
+		UDP:          true,
+		UDPRemoteDNS: true,
+		UDPDNSServer: "::1",
+	})
+	require.NoError(t, err)
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer shortCancel()
+	_, err = ssIPv6DNS.ListenPacketContext(shortCtx, &C.Metadata{
+		NetWork: C.UDP,
+		Host:    "ipv6-server-test.invalid.local",
+		DstPort: 443,
+	})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "udp remote dns invalid server", "bare IPv6 udp-dns-server must auto-append :53 cleanly")
 }
