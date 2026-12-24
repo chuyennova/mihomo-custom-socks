@@ -23,5 +23,6 @@ func Tags() (tags []string) {
 		tags = append(tags, "with_gvisor")
 	}
 	tags = append(tags, "with_network_profile")
+	tags = append(tags, "with_profile_routing")
 	return
 }

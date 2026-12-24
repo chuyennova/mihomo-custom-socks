@@ -2,12 +2,16 @@ package outbound
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
@@ -17,7 +21,13 @@ import (
 	"github.com/metacubex/mihomo/transport/socks5"
 
 	"github.com/metacubex/tls"
+	"github.com/miekg/dns"
 )
+
+type socksUDPDNSCacheEntry struct {
+	ip        netip.Addr
+	expiresAt time.Time
+}
 
 type Socks5 struct {
 	*Base
@@ -27,6 +37,8 @@ type Socks5 struct {
 	tls            bool
 	skipCertVerify bool
 	tlsConfig      *tls.Config
+	udpDNSCacheMu  sync.Mutex
+	udpDNSCache    map[string]socksUDPDNSCacheEntry
 }
 
 type Socks5Option struct {
@@ -38,6 +50,8 @@ type Socks5Option struct {
 	Password       string `proxy:"password,omitempty"`
 	TLS            bool   `proxy:"tls,omitempty"`
 	UDP            bool   `proxy:"udp,omitempty"`
+	UDPRemoteDNS   bool   `proxy:"udp-remote-dns,omitempty"`
+	UDPDNSServer   string `proxy:"udp-dns-server,omitempty"`
 	SkipCertVerify bool   `proxy:"skip-cert-verify,omitempty"`
 	NameCertVerify string `proxy:"name-cert-verify,omitempty"`
 	Fingerprint    string `proxy:"fingerprint,omitempty"`
@@ -90,7 +104,11 @@ func (ss *Socks5) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Co
 
 // ListenPacketContext implements C.ProxyAdapter
 func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
-	if err = ss.ResolveUDP(ctx, metadata); err != nil {
+	if ss.option != nil && ss.option.UDPRemoteDNS && !metadata.Resolved() && metadata.Host != "" {
+		if err = ss.resolveUDPViaProxy(ctx, metadata); err != nil {
+			return nil, err
+		}
+	} else if err = ss.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
 	c, err := ss.dialer.DialContext(ctx, "tcp", ss.addr)
@@ -278,4 +296,152 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 func (uc *socksPacketConn) Close() error {
 	uc.tcpConn.Close()
 	return uc.PacketConn.Close()
+}
+
+// resolveUDPViaProxy resolves metadata.Host over TCP DNS (RFC 1035) tunneled through THIS
+// exact SOCKS5 outbound so UDP/QUIC (HTTP/3) under TUN fake-ip never leaks DNS to the host ISP
+// and resolves CDN IPs from the SOCKS5 proxy's own exit network.
+func (ss *Socks5) resolveUDPViaProxy(ctx context.Context, metadata *C.Metadata) error {
+	host := strings.TrimSuffix(strings.TrimSpace(metadata.Host), ".")
+	if host == "" {
+		return errors.New("udp remote dns: empty host")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		metadata.DstIP = ip.Unmap()
+		return nil
+	}
+
+	cacheKey := strings.ToLower(host) + "|" + strconv.Itoa(int(ss.prefer))
+	now := time.Now()
+	ss.udpDNSCacheMu.Lock()
+	if ss.udpDNSCache != nil {
+		if entry, ok := ss.udpDNSCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+			ss.udpDNSCacheMu.Unlock()
+			metadata.DstIP = entry.ip
+			return nil
+		}
+	}
+	ss.udpDNSCacheMu.Unlock()
+
+	dnsServer := "1.1.1.1:53"
+	if ss.option != nil && strings.TrimSpace(ss.option.UDPDNSServer) != "" {
+		dnsServer = strings.TrimSpace(ss.option.UDPDNSServer)
+		if !strings.Contains(dnsServer, ":") {
+			dnsServer = net.JoinHostPort(dnsServer, "53")
+		}
+	}
+	dnsMeta := &C.Metadata{NetWork: C.TCP}
+	if err := dnsMeta.SetRemoteAddress(dnsServer); err != nil {
+		return fmt.Errorf("udp remote dns invalid server %q: %w", dnsServer, err)
+	}
+
+	var qtypes []uint16
+	switch ss.prefer {
+	case C.IPv4Only:
+		qtypes = []uint16{dns.TypeA}
+	case C.IPv6Only:
+		qtypes = []uint16{dns.TypeAAAA}
+	case C.IPv6Prefer:
+		qtypes = []uint16{dns.TypeAAAA, dns.TypeA}
+	default:
+		qtypes = []uint16{dns.TypeA, dns.TypeAAAA}
+	}
+
+	var lastErr error
+	for _, qt := range qtypes {
+		ip, ttl, err := ss.queryTCPDNSViaProxy(ctx, dnsMeta, host, qt)
+		if err == nil && ip.IsValid() {
+			if ttl < 10*time.Second {
+				ttl = 10 * time.Second
+			} else if ttl > 300*time.Second {
+				ttl = 300 * time.Second
+			}
+			ss.udpDNSCacheMu.Lock()
+			if ss.udpDNSCache == nil || len(ss.udpDNSCache) >= 1024 {
+				ss.udpDNSCache = make(map[string]socksUDPDNSCacheEntry)
+			}
+			ss.udpDNSCache[cacheKey] = socksUDPDNSCacheEntry{
+				ip:        ip.Unmap(),
+				expiresAt: time.Now().Add(ttl),
+			}
+			ss.udpDNSCacheMu.Unlock()
+			metadata.DstIP = ip.Unmap()
+			return nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no DNS record for %s", host)
+	}
+	return fmt.Errorf("udp remote dns via socks5 [%s] failed for %s: %w", ss.Name(), host, lastErr)
+}
+
+func (ss *Socks5) queryTCPDNSViaProxy(ctx context.Context, dnsMeta *C.Metadata, host string, qtype uint16) (netip.Addr, time.Duration, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	conn, err := ss.DialContext(queryCtx, dnsMeta.Clone())
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	defer conn.Close()
+
+	if dl, ok := queryCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	}
+
+	req := new(dns.Msg)
+	req.SetQuestion(dns.Fqdn(host), qtype)
+	req.RecursionDesired = true
+	wire, err := req.Pack()
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+
+	frame := make([]byte, 2+len(wire))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(wire)))
+	copy(frame[2:], wire)
+	if _, err = conn.Write(frame); err != nil {
+		return netip.Addr{}, 0, err
+	}
+
+	var lenBuf [2]byte
+	if _, err = io.ReadFull(conn, lenBuf[:]); err != nil {
+		return netip.Addr{}, 0, err
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen <= 0 || respLen > 65535 {
+		return netip.Addr{}, 0, fmt.Errorf("invalid dns response length: %d", respLen)
+	}
+	respBuf := make([]byte, respLen)
+	if _, err = io.ReadFull(conn, respBuf); err != nil {
+		return netip.Addr{}, 0, err
+	}
+
+	resp := new(dns.Msg)
+	if err = resp.Unpack(respBuf); err != nil {
+		return netip.Addr{}, 0, err
+	}
+	if resp.Rcode != dns.RcodeSuccess {
+		return netip.Addr{}, 0, fmt.Errorf("dns rcode %d", resp.Rcode)
+	}
+	for _, ans := range resp.Answer {
+		switch rr := ans.(type) {
+		case *dns.A:
+			if qtype == dns.TypeA {
+				if ip, ok := netip.AddrFromSlice(rr.A.To4()); ok {
+					return ip, time.Duration(rr.Hdr.Ttl) * time.Second, nil
+				}
+			}
+		case *dns.AAAA:
+			if qtype == dns.TypeAAAA {
+				if ip, ok := netip.AddrFromSlice(rr.AAAA.To16()); ok {
+					return ip, time.Duration(rr.Hdr.Ttl) * time.Second, nil
+				}
+			}
+		}
+	}
+	return netip.Addr{}, 0, fmt.Errorf("no answer of type %d for %s", qtype, host)
 }

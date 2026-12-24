@@ -6,7 +6,11 @@ on:
       version:
         description: "Version string embedded in binary"
         required: false
-        default: "v1.19.32-custom-winprof-r2"
+        default: "v1.19.35-custom-profile-r1"
+      goamd64:
+        description: "GOAMD64 microarchitecture level (v1 = universal Intel/AMD x64, v3 = AVX2)"
+        required: false
+        default: "v1"
 
 permissions:
   contents: read
@@ -17,7 +21,7 @@ concurrency:
 
 jobs:
   build-windows-amd64:
-    name: Build Windows AMD64 (v1.19.32-custom-winprof-r2)
+    name: Build Windows AMD64 Universal x64 (v1.19.35-custom-profile-r1)
     runs-on: windows-latest
     defaults:
       run:
@@ -26,7 +30,7 @@ jobs:
       CGO_ENABLED: "0"
       GOOS: "windows"
       GOARCH: "amd64"
-      GOAMD64: "v1"
+      GOAMD64: "${{ github.event.inputs.goamd64 || 'v1' }}"
       GOTOOLCHAIN: "local"
       MSYS_NO_PATHCONV: "1"
 
@@ -36,17 +40,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go toolchain from go.mod
+      - name: Set up Go 1.26 toolchain
         uses: actions/setup-go@v5
         with:
-          go-version-file: "go.mod"
+          go-version: "1.26"
           cache: true
 
       - name: Verify Go and Git environment
         run: |
           set -euo pipefail
           go version
-          go env
+          go env GOOS GOARCH GOAMD64 CGO_ENABLED
           echo "Commit SHA: $(git rev-parse HEAD)"
 
       - name: Download and verify dependencies
@@ -55,22 +59,24 @@ jobs:
           go mod download
           go mod verify
 
-      - name: Run Windows Network Profile unit and integration tests
+      - name: Run Profile Routing and Network Profile unit and integration tests
         run: |
           set -euo pipefail
           mkdir -p dist
-          go test -v ./component/dialer -run "TestNormalizeAndResolveNetworkProfile|TestNetworkProfileSocketApplication|TestPacketJA4TAndWindowsPacketRewriter" 2>&1 | tee dist/test.log
+          go test -v ./component/process -run "TestExtractProfileFromCmdLine|TestProfileRouteStoreFullPathAndBasenamePriority|TestWindowsProcessTreeProfileResolution" 2>&1 | tee dist/test.log
+          go test -v ./hub/route -run "TestProfileRoutesAPIAndDynamicRuleMatching" 2>&1 | tee -a dist/test.log
+          go test -v ./component/dialer -run "TestNormalizeAndResolveNetworkProfile|TestNetworkProfileSocketApplication|TestPacketJA4TAndWindowsPacketRewriter" 2>&1 | tee -a dist/test.log
           go test -v -tags "with_gvisor" ./adapter/outbound -run "TestL3IPStackWindowsNetworkProfileBeforeAfterJA4T" 2>&1 | tee -a dist/test.log
-          go test -v ./config -run "TestParseNetworkProfileConfigAndBackwardCompatibility|TestSocks5OutboundWithWindowsNetworkProfileEndToEnd|TestValidateDialerProxies" 2>&1 | tee -a dist/test.log
+          go test -v ./config -run "TestParseProfileRoutingRulesAndSocks5UDPRemoteDNS|TestSocks5UDPRemoteDNSResolvesViaProxyWithoutHostDNS|TestParseNetworkProfileConfigAndBackwardCompatibility|TestSocks5OutboundWithWindowsNetworkProfileEndToEnd|TestValidateDialerProxies" 2>&1 | tee -a dist/test.log
 
-      - name: Build Mihomo Windows AMD64
+      - name: Build Mihomo Windows AMD64 (Universal x64 GOAMD64=v1)
         run: |
           set -euo pipefail
           mkdir -p dist
-          VERSION="${{ github.event.inputs.version || 'v1.19.32-custom-winprof-r2' }}"
+          VERSION="${{ github.event.inputs.version || 'v1.19.35-custom-profile-r1' }}"
           BUILDTIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           LDFLAGS="-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid="
-          echo "Building Mihomo ${VERSION} (${BUILDTIME})..."
+          echo "Building Mihomo ${VERSION} (GOAMD64=${GOAMD64}, ${BUILDTIME})..."
           go build -v -tags "with_gvisor" -trimpath -ldflags "${LDFLAGS}" -o dist/mihomo-windows-amd64.exe . 2>&1 | tee dist/build.log
           ls -lh dist/mihomo-windows-amd64.exe
 
@@ -79,16 +85,17 @@ jobs:
           set -euo pipefail
           ./dist/mihomo-windows-amd64.exe -v | tee dist/version.txt
           grep -F "Mihomo Meta" dist/version.txt
-          grep -F "v1.19.32" dist/version.txt
+          grep -F "v1.19.35" dist/version.txt
           grep -F "with_gvisor" dist/version.txt
           grep -F "with_network_profile" dist/version.txt
+          grep -F "with_profile_routing" dist/version.txt
           sha256sum dist/mihomo-windows-amd64.exe | tee dist/sha256sum.txt
 
       - name: Upload Windows AMD64 artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mihomo-windows-amd64-v1.19.32
+          name: mihomo-windows-amd64-v1.19.35
           path: |
             dist/mihomo-windows-amd64.exe
             dist/version.txt

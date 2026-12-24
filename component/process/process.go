@@ -22,6 +22,10 @@ func FindProcessName(network string, srcIP netip.Addr, srcPort int) (uint32, str
 	return findProcessName(network, srcIP, srcPort)
 }
 
+func FindProcessInfo(network string, srcIP netip.Addr, srcPort int) (ProcessInfo, error) {
+	return findProcessInfo(network, srcIP, srcPort)
+}
+
 // PackageNameResolver
 // never change type traits because it's used in CMFA
 type PackageNameResolver func(metadata *C.Metadata) (string, error)

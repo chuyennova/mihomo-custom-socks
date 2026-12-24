@@ -1116,15 +1116,17 @@ func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders 
 	// parse rules
 	for idx, line := range rulesConfig {
 		tp, payload, target, params := RC.ParseRulePayload(line, true)
-		if target == "" {
-			return nil, fmt.Errorf("%s[%d] [%s] error: format invalid", format, idx, line)
-		}
+		if tp != "PROCESS-PROFILE-MAP" || target != "" {
+			if target == "" {
+				return nil, fmt.Errorf("%s[%d] [%s] error: format invalid", format, idx, line)
+			}
 
-		if _, ok := proxies[target]; !ok {
-			if tp != "SUB-RULE" {
-				return nil, fmt.Errorf("%s[%d] [%s] error: proxy [%s] not found", format, idx, line, target)
-			} else if _, ok = subRules[target]; !ok {
-				return nil, fmt.Errorf("%s[%d] [%s] error: sub-rule [%s] not found", format, idx, line, target)
+			if _, ok := proxies[target]; !ok {
+				if tp != "SUB-RULE" {
+					return nil, fmt.Errorf("%s[%d] [%s] error: proxy [%s] not found", format, idx, line, target)
+				} else if _, ok = subRules[target]; !ok {
+					return nil, fmt.Errorf("%s[%d] [%s] error: sub-rule [%s] not found", format, idx, line, target)
+				}
 			}
 		}
 

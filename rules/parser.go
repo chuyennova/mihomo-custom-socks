@@ -10,7 +10,7 @@ import (
 )
 
 func ParseRule(tp, payload, target string, params []string, subRules map[string][]C.Rule) (parsed C.Rule, parseErr error) {
-	if tp != "MATCH" && payload == "" { // only MATCH allowed doesn't contain payload
+	if tp != "MATCH" && tp != "PROCESS-PROFILE-MAP" && payload == "" { // only MATCH and PROCESS-PROFILE-MAP allowed without payload
 		return nil, fmt.Errorf("missing subsequent parameters: %s", tp)
 	}
 
@@ -67,6 +67,13 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
 		parsed, parseErr = RC.NewProcess(payload, target, C.ProcessNameWildcard)
 	case "PROCESS-PATH-WILDCARD":
 		parsed, parseErr = RC.NewProcess(payload, target, C.ProcessPathWildcard)
+	case "PROCESS-PROFILE":
+		parsed, parseErr = RC.NewProcess(payload, target, C.ProcessProfile)
+	case "PROCESS-PROFILE-REGEX":
+		parsed, parseErr = RC.NewProcess(payload, target, C.ProcessProfileRegex)
+	case "PROCESS-PROFILE-MAP":
+		parsed = RC.NewProcessProfileMap(target)
+		parseErr = nil
 	case "NETWORK":
 		parsed, parseErr = RC.NewNetworkType(payload, target)
 	case "UID":

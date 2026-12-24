@@ -1,10 +1,12 @@
 package process
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"sync"
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/log"
@@ -18,15 +20,51 @@ const (
 	udpTableFunc      = "GetExtendedUdpTable"
 	udpTablePid       = 1
 	queryProcNameFunc = "QueryFullProcessImageNameW"
+
+	ntProcessBasicInformation       = 0
+	ntProcessCommandLineInformation = 60
+
+	ntStatusInfoLengthMismatch = 0xC0000004
+	ntStatusBufferTooSmall     = 0xC0000023
+	ntStatusBufferOverflow     = 0x80000005
+
+	maxParentWalkDepth     = 8
+	maxProcessCacheEntries = 4096
 )
 
 var (
 	getExTCPTable uintptr
 	getExUDPTable uintptr
 	queryProcName uintptr
+	ntQueryInfo   uintptr
 
 	once sync.Once
+
+	procProfileCacheMu sync.RWMutex
+	procProfileCache   = make(map[uint32]cachedProcessProfile)
 )
+
+type cachedProcessProfile struct {
+	creationTime uint64
+	execPath     string
+	rootPid      uint32
+	profile      string
+	profilePath  string
+}
+
+type processBasicInformation struct {
+	Reserved1                    uintptr
+	PebBaseAddress               uintptr
+	Reserved2                    [2]uintptr
+	UniqueProcessId              uintptr
+	InheritedFromUniqueProcessId uintptr
+}
+
+type ntUnicodeString struct {
+	Length        uint16
+	MaximumLength uint16
+	Buffer        *uint16
+}
 
 func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uint32, uint32, error) {
 	return 0, 0, ErrPlatformNotSupport
@@ -58,10 +96,17 @@ func initWin32API() error {
 		return fmt.Errorf("GetProcAddress of %s failed: %s", queryProcNameFunc, err.Error())
 	}
 
+	// Best-effort load of ntdll!NtQueryInformationProcess for browser profile routing
+	if hNt, ntErr := windows.LoadLibrary("ntdll.dll"); ntErr == nil {
+		if proc, procErr := windows.GetProcAddress(hNt, "NtQueryInformationProcess"); procErr == nil {
+			ntQueryInfo = proc
+		}
+	}
+
 	return nil
 }
 
-func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string, error) {
+func ensureWin32APIInit() {
 	once.Do(func() {
 		err := initWin32API()
 		if err != nil {
@@ -70,6 +115,10 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 			return
 		}
 	})
+}
+
+func findSocketOwnerPID(network string, ip netip.Addr, srcPort int) (uint32, error) {
+	ensureWin32APIInit()
 	family := windows.AF_INET
 	if ip.Is6() {
 		family = windows.AF_INET6
@@ -85,22 +134,266 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 		fn = getExUDPTable
 		class = udpTablePid
 	default:
-		return 0, "", ErrInvalidNetwork
+		return 0, ErrInvalidNetwork
+	}
+
+	if fn == 0 {
+		return 0, ErrNotFound
 	}
 
 	buf, err := getTransportTable(fn, family, class)
 	if err != nil {
-		return 0, "", err
+		return 0, err
 	}
 
 	s := newSearcher(family == windows.AF_INET, network == TCP)
-
 	pid, err := s.Search(buf, ip, uint16(srcPort))
+	if err == nil {
+		return pid, nil
+	}
+
+	// Dual-stack IPv6 UDP sockets (IPV6_V6ONLY=0) bound to [::] can emit IPv4 QUIC/HTTP3 packets.
+	// If AF_INET lookup misses, fall back to checking the AF_INET6 UDP table for [::]:srcPort.
+	if network == UDP && ip.Is4() && err == ErrNotFound {
+		if buf6, err6 := getTransportTable(fn, windows.AF_INET6, class); err6 == nil {
+			s6 := newSearcher(false, false)
+			if pid6, err6 := s6.Search(buf6, netip.IPv6Unspecified(), uint16(srcPort)); err6 == nil {
+				return pid6, nil
+			}
+		}
+	}
+
+	return 0, err
+}
+
+func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string, error) {
+	info, err := findProcessInfo(network, ip, srcPort)
 	if err != nil {
 		return 0, "", err
 	}
-	pp, err := getExecPathFromPID(pid)
-	return 0, pp, err
+	return info.Uid, info.Path, nil
+}
+
+func findProcessInfo(network string, ip netip.Addr, srcPort int) (ProcessInfo, error) {
+	pid, err := findSocketOwnerPID(network, ip, srcPort)
+	if err != nil {
+		return ProcessInfo{}, err
+	}
+	return ResolveProcessInfoByPID(pid)
+}
+
+// ResolveProcessInfoByPID resolves the executable path, root browser PID, and browser profile
+// (--user-data-dir / -profile / --profile / --mihomo-profile) for a Windows PID using
+// PROCESS_QUERY_LIMITED_INFORMATION and PID-reuse-safe creation-time caching.
+func ResolveProcessInfoByPID(pid uint32) (ProcessInfo, error) {
+	ensureWin32APIInit()
+
+	// kernel process starts with a colon in order to distinguish with normal processes
+	switch pid {
+	case 0:
+		// reserved pid for system idle process
+		return ProcessInfo{Path: ":System Idle Process", Pid: 0}, nil
+	case 4:
+		// reserved pid for windows kernel image
+		return ProcessInfo{Path: ":System", Pid: 4}, nil
+	}
+
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ProcessInfo{}, err
+	}
+	defer windows.CloseHandle(h)
+
+	ctime, hasCtime := getProcessCreationTime(h)
+	if hasCtime {
+		procProfileCacheMu.RLock()
+		cached, ok := procProfileCache[pid]
+		procProfileCacheMu.RUnlock()
+		if ok && cached.creationTime == ctime {
+			return ProcessInfo{
+				Path:        cached.execPath,
+				Pid:         pid,
+				RootPid:     cached.rootPid,
+				Profile:     cached.profile,
+				ProfilePath: cached.profilePath,
+			}, nil
+		}
+	}
+
+	execPath, err := getExecPathFromHandle(h)
+	if err != nil {
+		return ProcessInfo{}, err
+	}
+
+	rootPid, profileID, profilePath := resolveBrowserProfileFromProcessTree(pid, h, ctime, hasCtime)
+
+	if hasCtime {
+		procProfileCacheMu.Lock()
+		if len(procProfileCache) >= maxProcessCacheEntries {
+			procProfileCache = make(map[uint32]cachedProcessProfile)
+		}
+		procProfileCache[pid] = cachedProcessProfile{
+			creationTime: ctime,
+			execPath:     execPath,
+			rootPid:      rootPid,
+			profile:      profileID,
+			profilePath:  profilePath,
+		}
+		procProfileCacheMu.Unlock()
+	}
+
+	return ProcessInfo{
+		Path:        execPath,
+		Pid:         pid,
+		RootPid:     rootPid,
+		Profile:     profileID,
+		ProfilePath: profilePath,
+	}, nil
+}
+
+func getProcessCreationTime(h windows.Handle) (uint64, bool) {
+	var ct, et, kt, ut windows.Filetime
+	if err := windows.GetProcessTimes(h, &ct, &et, &kt, &ut); err != nil {
+		return 0, false
+	}
+	return (uint64(ct.HighDateTime) << 32) | uint64(ct.LowDateTime), true
+}
+
+func getParentPIDFromHandle(h windows.Handle) (uint32, bool) {
+	if ntQueryInfo == 0 {
+		return 0, false
+	}
+	var pbi processBasicInformation
+	var retLen uint32
+	status, _, _ := syscall.Syscall6(
+		ntQueryInfo, 5,
+		uintptr(h),
+		uintptr(ntProcessBasicInformation),
+		uintptr(unsafe.Pointer(&pbi)),
+		unsafe.Sizeof(pbi),
+		uintptr(unsafe.Pointer(&retLen)),
+		0,
+	)
+	if status != 0 {
+		return 0, false
+	}
+	return uint32(pbi.InheritedFromUniqueProcessId), true
+}
+
+func getCommandLineFromHandle(h windows.Handle) (string, bool) {
+	if ntQueryInfo == 0 {
+		return "", false
+	}
+	bufSize := uint32(4096)
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, bufSize)
+		var retLen uint32
+		status, _, _ := syscall.Syscall6(
+			ntQueryInfo, 5,
+			uintptr(h),
+			uintptr(ntProcessCommandLineInformation),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			uintptr(unsafe.Pointer(&retLen)),
+			0,
+		)
+		if status == 0 {
+			if len(buf) < int(unsafe.Sizeof(ntUnicodeString{})) {
+				return "", false
+			}
+			us := (*ntUnicodeString)(unsafe.Pointer(&buf[0]))
+			if us.Length == 0 || us.Buffer == nil {
+				return "", true
+			}
+			baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+			strAddr := uintptr(unsafe.Pointer(us.Buffer))
+			if strAddr < baseAddr {
+				return "", false
+			}
+			off := int(strAddr - baseAddr)
+			byteLen := int(us.Length)
+			if off < 0 || byteLen < 0 || off+byteLen > len(buf) {
+				return "", false
+			}
+			u16 := make([]uint16, byteLen/2)
+			for i := 0; i < len(u16); i++ {
+				u16[i] = binary.LittleEndian.Uint16(buf[off+i*2 : off+i*2+2])
+			}
+			return string(utf16.Decode(u16)), true
+		}
+		if (status == ntStatusInfoLengthMismatch || status == ntStatusBufferTooSmall || status == ntStatusBufferOverflow) && retLen > bufSize && retLen <= 256*1024 {
+			bufSize = retLen + 64
+			continue
+		}
+		return "", false
+	}
+	return "", false
+}
+
+// resolveBrowserProfileFromProcessTree inspects pid's command line and, if needed, walks up
+// the parent chain (e.g. Chromium NetworkService child -> root chrome.exe) while checking
+// creation timestamps to guarantee immunity against Windows PID reuse.
+func resolveBrowserProfileFromProcessTree(startPid uint32, startHandle windows.Handle, startCtime uint64, hasStartCtime bool) (rootPid uint32, profileID string, profilePath string) {
+	if ntQueryInfo == 0 {
+		return 0, "", ""
+	}
+
+	visited := make(map[uint32]struct{}, maxParentWalkDepth)
+	curPid := startPid
+	curHandle := startHandle
+	curCtime := startCtime
+	hasCurCtime := hasStartCtime
+	var prevCtime uint64
+	hasPrevCtime := false
+
+	for depth := 0; depth < maxParentWalkDepth; depth++ {
+		if curPid <= 4 {
+			break
+		}
+		if _, seen := visited[curPid]; seen {
+			break
+		}
+		visited[curPid] = struct{}{}
+
+		ownHandle := false
+		if depth > 0 {
+			h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, curPid)
+			if err != nil {
+				break
+			}
+			curHandle = h
+			ownHandle = true
+			curCtime, hasCurCtime = getProcessCreationTime(curHandle)
+			// Anti-PID-reuse guard: a legitimate ancestor cannot have been created AFTER its child.
+			if hasPrevCtime && hasCurCtime && curCtime > prevCtime {
+				_ = windows.CloseHandle(curHandle)
+				break
+			}
+		}
+
+		if cmdline, ok := getCommandLineFromHandle(curHandle); ok && cmdline != "" {
+			if id, path := ExtractProfileFromCmdLine(cmdline); path != "" {
+				if ownHandle {
+					_ = windows.CloseHandle(curHandle)
+				}
+				return curPid, id, path
+			}
+		}
+
+		ppid, hasParent := getParentPIDFromHandle(curHandle)
+		if ownHandle {
+			_ = windows.CloseHandle(curHandle)
+		}
+		if !hasParent || ppid <= 4 || ppid == curPid {
+			break
+		}
+
+		prevCtime = curCtime
+		hasPrevCtime = hasCurCtime
+		curPid = ppid
+	}
+
+	return 0, "", ""
 }
 
 type searcher struct {
@@ -213,6 +506,13 @@ func getExecPathFromPID(pid uint32) (string, error) {
 	}
 	defer windows.CloseHandle(h)
 
+	return getExecPathFromHandle(h)
+}
+
+func getExecPathFromHandle(h windows.Handle) (string, error) {
+	if queryProcName == 0 {
+		return "", ErrNotFound
+	}
 	buf := make([]uint16, syscall.MAX_LONG_PATH)
 	size := uint32(len(buf))
 	r1, _, err := syscall.Syscall6(

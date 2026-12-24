@@ -3,6 +3,7 @@ package common
 import (
 	"strings"
 
+	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/wildcard"
 	C "github.com/metacubex/mihomo/constant"
 
@@ -33,6 +34,38 @@ func (ps *Process) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, 
 	if helper.FindProcess != nil {
 		helper.FindProcess()
 	}
+
+	switch ps.ruleType {
+	case C.ProcessProfile:
+		if metadata.ProcessProfilePath == "" && metadata.ProcessProfile == "" {
+			return false, ps.adapter
+		}
+		want := process.NormalizeProfileKey(ps.pattern)
+		if want == "" {
+			return false, ps.adapter
+		}
+		if process.NormalizeProfileKey(metadata.ProcessProfilePath) == want ||
+			process.NormalizeProfileKey(metadata.ProcessProfile) == want {
+			return true, ps.adapter
+		}
+		return false, ps.adapter
+	case C.ProcessProfileRegex:
+		if metadata.ProcessProfilePath == "" && metadata.ProcessProfile == "" {
+			return false, ps.adapter
+		}
+		if metadata.ProcessProfilePath != "" {
+			if match, _ := ps.regexp.MatchString(metadata.ProcessProfilePath); match {
+				return true, ps.adapter
+			}
+		}
+		if metadata.ProcessProfile != "" {
+			if match, _ := ps.regexp.MatchString(metadata.ProcessProfile); match {
+				return true, ps.adapter
+			}
+		}
+		return false, ps.adapter
+	}
+
 	var target string
 	switch ps.ruleType {
 	case C.ProcessName, C.ProcessNameRegex, C.ProcessNameWildcard:
@@ -60,7 +93,7 @@ func NewProcess(pattern string, adapter string, ruleType C.RuleType) (*Process, 
 		ruleType: ruleType,
 	}
 	switch ps.ruleType {
-	case C.ProcessNameRegex, C.ProcessPathRegex:
+	case C.ProcessNameRegex, C.ProcessPathRegex, C.ProcessProfileRegex:
 		r, err := regexp2.Compile(pattern, regexp2.IgnoreCase)
 		if err != nil {
 			return nil, err
@@ -71,4 +104,53 @@ func NewProcess(pattern string, adapter string, ruleType C.RuleType) (*Process, 
 	return ps, nil
 }
 
+// ProcessProfileMap routes browser traffic dynamically according to process.DefaultProfileRoutes
+// (updated hot via REST API /profile-routes without reloading YAML or dropping other sessions).
+type ProcessProfileMap struct {
+	Base
+	fallbackAdapter string
+	store           *process.ProfileRouteStore
+}
+
+func (m *ProcessProfileMap) Payload() string {
+	return ""
+}
+
+func (m *ProcessProfileMap) Adapter() string {
+	return m.fallbackAdapter
+}
+
+func (m *ProcessProfileMap) RuleType() C.RuleType {
+	return C.ProcessProfileMap
+}
+
+func (m *ProcessProfileMap) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
+	if helper.FindProcess != nil {
+		helper.FindProcess()
+	}
+	if metadata.ProcessProfilePath == "" && metadata.ProcessProfile == "" {
+		return false, ""
+	}
+	store := m.store
+	if store == nil {
+		store = process.DefaultProfileRoutes
+	}
+	if proxyName, _, ok := store.Lookup(metadata.ProcessProfilePath, metadata.ProcessProfile); ok && proxyName != "" {
+		return true, proxyName
+	}
+	if m.fallbackAdapter != "" && !strings.EqualFold(m.fallbackAdapter, "PASS") {
+		return true, m.fallbackAdapter
+	}
+	return false, ""
+}
+
+func NewProcessProfileMap(fallbackAdapter string) *ProcessProfileMap {
+	return &ProcessProfileMap{
+		Base:            Base{},
+		fallbackAdapter: strings.TrimSpace(fallbackAdapter),
+		store:           process.DefaultProfileRoutes,
+	}
+}
+
 var _ C.Rule = (*Process)(nil)
+var _ C.Rule = (*ProcessProfileMap)(nil)

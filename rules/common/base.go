@@ -49,10 +49,10 @@ func ParseRulePayload(ruleRaw string, needTarget bool) (tp, payload, target stri
 	tp = strings.ToUpper(item[0])
 	if len(item) > 1 {
 		switch tp {
-		case "MATCH":
-			// MATCH doesn't contain payload and params
+		case "MATCH", "PROCESS-PROFILE-MAP":
+			// MATCH and PROCESS-PROFILE-MAP don't contain payload and params (optional target)
 			target = item[1]
-		case "NOT", "OR", "AND", "SUB-RULE", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX":
+		case "NOT", "OR", "AND", "SUB-RULE", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX", "PROCESS-PROFILE-REGEX":
 			// some type of rules that has comma in payload and don't need params
 			if needTarget {
 				l := len(item)

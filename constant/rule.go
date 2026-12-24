@@ -31,6 +31,9 @@ const (
 	ProcessPathRegex
 	ProcessNameWildcard
 	ProcessPathWildcard
+	ProcessProfile
+	ProcessProfileRegex
+	ProcessProfileMap
 	RematchName
 	RuleSet
 	Network
@@ -98,6 +101,12 @@ func (rt RuleType) String() string {
 		return "ProcessNameWildcard"
 	case ProcessPathWildcard:
 		return "ProcessPathWildcard"
+	case ProcessProfile:
+		return "ProcessProfile"
+	case ProcessProfileRegex:
+		return "ProcessProfileRegex"
+	case ProcessProfileMap:
+		return "ProcessProfileMap"
 	case RematchName:
 		return "RematchName"
 	case MATCH:

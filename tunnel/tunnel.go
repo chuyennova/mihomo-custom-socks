@@ -360,13 +360,17 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 				attemptProcessLookup = false
 				if !features.CMFA {
 					// normal check for process
-					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
+					info, err := process.FindProcessInfo(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
 					if err != nil {
 						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
 					} else {
-						metadata.Process = filepath.Base(path)
-						metadata.ProcessPath = path
-						metadata.Uid = uid
+						metadata.Process = filepath.Base(info.Path)
+						metadata.ProcessPath = info.Path
+						metadata.Uid = info.Uid
+						metadata.ProcessPid = info.Pid
+						metadata.RootPid = info.RootPid
+						metadata.ProcessProfile = info.Profile
+						metadata.ProcessProfilePath = info.ProfilePath
 
 						if pkg, err := process.FindPackageName(metadata); err == nil { // for android (not CMFA) package names
 							metadata.Process = pkg

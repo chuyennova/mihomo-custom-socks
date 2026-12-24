@@ -205,10 +205,14 @@ type Metadata struct {
 	RematchName  string     `json:"rematchName"`
 	Host         string     `json:"host"`
 	DNSMode      DNSMode    `json:"dnsMode"`
-	Uid          uint32     `json:"uid"`
-	Process      string     `json:"process"`
-	ProcessPath  string     `json:"processPath"`
-	SpecialProxy string     `json:"specialProxy"`
+	Uid                uint32     `json:"uid"`
+	Process            string     `json:"process"`
+	ProcessPath        string     `json:"processPath"`
+	ProcessPid         uint32     `json:"processPid,omitempty"`
+	RootPid            uint32     `json:"rootPid,omitempty"`
+	ProcessProfile     string     `json:"processProfile,omitempty"`
+	ProcessProfilePath string     `json:"processProfilePath,omitempty"`
+	SpecialProxy       string     `json:"specialProxy"`
 	SpecialRules string     `json:"specialRules"`
 	RemoteDst    string     `json:"remoteDestination"`
 	DSCP         uint8      `json:"dscp"`
@@ -237,6 +241,10 @@ func (m *Metadata) SourceDetail() string {
 	}
 
 	switch {
+	case m.Process != "" && m.ProcessProfile != "" && m.Uid != 0:
+		return fmt.Sprintf("%s(%s, profile=%s, uid=%d)", m.SourceAddress(), m.Process, m.ProcessProfile, m.Uid)
+	case m.Process != "" && m.ProcessProfile != "":
+		return fmt.Sprintf("%s(%s, profile=%s)", m.SourceAddress(), m.Process, m.ProcessProfile)
 	case m.Process != "" && m.Uid != 0:
 		return fmt.Sprintf("%s(%s, uid=%d)", m.SourceAddress(), m.Process, m.Uid)
 	case m.Uid != 0:
