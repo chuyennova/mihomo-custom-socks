@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,7 +78,11 @@ func TestProfileHelperProcess(t *testing.T) {
 		}
 		b, _ := json.Marshal(rep)
 		fmt.Println("@@PROFILE_HELPER@@" + string(b))
-		time.Sleep(10 * time.Second)
+
+		// Wait until test closes server-side TCP socket (clean instant shutdown, no dangling handles)
+		_ = tcpConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		buf := make([]byte, 16)
+		_, _ = tcpConn.Read(buf)
 		os.Exit(0)
 	}
 }
@@ -91,17 +96,26 @@ func TestWindowsProcessTreeProfileResolution(t *testing.T) {
 	defer ln.Close()
 	targetPort := ln.Addr().(*net.TCPAddr).Port
 
+	var connsMu sync.Mutex
+	var acceptedConns []net.Conn
+	closeAllConns := func() {
+		connsMu.Lock()
+		for _, c := range acceptedConns {
+			_ = c.Close()
+		}
+		acceptedConns = nil
+		connsMu.Unlock()
+	}
+
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				buf := make([]byte, 16)
-				_, _ = conn.Read(buf)
-			}(c)
+			connsMu.Lock()
+			acceptedConns = append(acceptedConns, c)
+			connsMu.Unlock()
 		}
 	}()
 
@@ -144,11 +158,6 @@ func TestWindowsProcessTreeProfileResolution(t *testing.T) {
 		"MIHOMO_PROFILE_TEST_ROLE=chrome_parent",
 		"MIHOMO_PROFILE_TEST_TARGET_PORT="+strconv.Itoa(targetPort),
 	)
-	defer func() {
-		if chromeParent.Process != nil {
-			_ = chromeParent.Process.Kill()
-		}
-	}()
 	repChrome := readReport(chromeParent)
 	require.NotEqual(t, uint32(chromeParent.Process.Pid), repChrome.Pid, "child socket PID must differ from parent PID")
 
@@ -181,11 +190,6 @@ func TestWindowsProcessTreeProfileResolution(t *testing.T) {
 		"MIHOMO_PROFILE_TEST_ROLE=firefox_direct",
 		"MIHOMO_PROFILE_TEST_TARGET_PORT="+strconv.Itoa(targetPort),
 	)
-	defer func() {
-		if ffProc.Process != nil {
-			_ = ffProc.Process.Kill()
-		}
-	}()
 	repFF := readReport(ffProc)
 
 	ffTCPInfo, err := FindProcessInfo(TCP, netip.MustParseAddr("127.0.0.1"), repFF.TCPPort)
@@ -198,4 +202,9 @@ func TestWindowsProcessTreeProfileResolution(t *testing.T) {
 	ffUDPInfo, err := FindProcessInfo(UDP, netip.MustParseAddr("127.0.0.1"), repFF.UDPPort)
 	require.NoError(t, err)
 	require.Equal(t, "ci_firefox_profile_02", ffUDPInfo.Profile)
+
+	// Signal clean exit to all helper processes and wait for full termination before go test deletes test.exe
+	closeAllConns()
+	_ = chromeParent.Wait()
+	_ = ffProc.Wait()
 }
