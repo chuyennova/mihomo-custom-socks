@@ -548,7 +548,7 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 			"[NetworkProfile] Outbound WireGuard L3 [%s] bound to profile=%s (L3 stack MTU=%d, CC=%s, L3/L4 SYN packet rewriter active, target JA4T=%s)",
 			option.Name,
 			spec.Name,
-			mtu,
+			option.MTU,
 			option.IPStack.CongestionController,
 			spec.TargetJA4T,
 		)
