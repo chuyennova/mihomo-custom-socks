@@ -3,14 +3,24 @@ package tunnel
 import (
 	"testing"
 
-	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/component/process"
 	C "github.com/metacubex/mihomo/constant"
 	RC "github.com/metacubex/mihomo/rules/common"
 
 	"github.com/stretchr/testify/require"
 )
+
+type stubProfileTestProxy struct {
+	C.Proxy
+	name string
+	tp   C.AdapterType
+	udp  bool
+}
+
+func (p *stubProfileTestProxy) Name() string                      { return p.name }
+func (p *stubProfileTestProxy) Type() C.AdapterType               { return p.tp }
+func (p *stubProfileTestProxy) SupportUDP() bool                  { return p.udp }
+func (p *stubProfileTestProxy) Unwrap(*C.Metadata, bool) C.Proxy  { return nil }
 
 func TestProfileRuleFailClosedOnUnsupportedUDPAndMissingProxy(t *testing.T) {
 	configMux.Lock()
@@ -29,28 +39,12 @@ func TestProfileRuleFailClosedOnUnsupportedUDPAndMissingProxy(t *testing.T) {
 
 	process.DefaultProfileRoutes.Clear()
 
-	socksTCPOnly, err := outbound.NewSocks5(outbound.Socks5Option{
-		Name:   "SOCKS_TCP_ONLY",
-		Server: "127.0.0.1",
-		Port:   1080,
-		UDP:    false,
-	})
-	require.NoError(t, err)
-
-	socksWithUDP, err := outbound.NewSocks5(outbound.Socks5Option{
-		Name:   "SOCKS_WITH_UDP",
-		Server: "127.0.0.1",
-		Port:   1081,
-		UDP:    true,
-	})
-	require.NoError(t, err)
-
 	UpdateProxies(map[string]C.Proxy{
-		"DIRECT":         adapter.NewProxy(outbound.NewDirect()),
-		"REJECT":         adapter.NewProxy(outbound.NewReject()),
-		"PASS":           adapter.NewProxy(outbound.NewPass()),
-		"SOCKS_TCP_ONLY": adapter.NewProxy(socksTCPOnly),
-		"SOCKS_WITH_UDP": adapter.NewProxy(socksWithUDP),
+		"DIRECT":         &stubProfileTestProxy{name: "DIRECT", tp: C.Direct, udp: true},
+		"REJECT":         &stubProfileTestProxy{name: "REJECT", tp: C.Reject, udp: true},
+		"PASS":           &stubProfileTestProxy{name: "PASS", tp: C.Pass, udp: true},
+		"SOCKS_TCP_ONLY": &stubProfileTestProxy{name: "SOCKS_TCP_ONLY", tp: C.Socks5, udp: false},
+		"SOCKS_WITH_UDP": &stubProfileTestProxy{name: "SOCKS_WITH_UDP", tp: C.Socks5, udp: true},
 	}, origProviders)
 
 	staticProfileRule, err := RC.NewProcess("static-tcp-only", "SOCKS_TCP_ONLY", C.ProcessProfile)
