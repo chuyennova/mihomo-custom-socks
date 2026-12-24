@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	stdhttp "net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,10 +16,39 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	RC "github.com/metacubex/mihomo/rules/common"
 	"github.com/metacubex/mihomo/tunnel"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/metacubex/http"
 	"github.com/stretchr/testify/require"
 )
+
+type stubProfileTracker struct {
+	statistic.Tracker
+	info   *statistic.TrackerInfo
+	closed atomic.Bool
+}
+
+func newStubProfileTracker(profile, profilePath string) *stubProfileTracker {
+	id, _ := uuid.NewV4()
+	return &stubProfileTracker{
+		info: &statistic.TrackerInfo{
+			UUID: id,
+			Metadata: &C.Metadata{
+				ProcessProfile:     profile,
+				ProcessProfilePath: profilePath,
+			},
+		},
+	}
+}
+
+func (s *stubProfileTracker) ID() string                 { return s.info.UUID.String() }
+func (s *stubProfileTracker) Info() *statistic.TrackerInfo { return s.info }
+func (s *stubProfileTracker) Close() error {
+	s.closed.Store(true)
+	statistic.DefaultManager.Leave(s)
+	return nil
+}
 
 func TestProfileRoutesAPIAndDynamicRuleMatching(t *testing.T) {
 	origProxies := tunnel.Proxies()
@@ -48,7 +78,7 @@ func TestProfileRoutesAPIAndDynamicRuleMatching(t *testing.T) {
 	baseURL := "http://" + ln.Addr().String()
 	client := &stdhttp.Client{Timeout: 5 * time.Second}
 
-	doReq := func(method, path string, body any, auth bool) (int, []byte) {
+	doReq := func(method, path string, body any, auth bool) (int, stdhttp.Header, []byte) {
 		var buf bytes.Buffer
 		if body != nil {
 			require.NoError(t, json.NewEncoder(&buf).Encode(body))
@@ -64,30 +94,30 @@ func TestProfileRoutesAPIAndDynamicRuleMatching(t *testing.T) {
 		defer resp.Body.Close()
 		b, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
-		return resp.StatusCode, b
+		return resp.StatusCode, resp.Header, b
 	}
 
 	// 1. Unauthorized without secret must be rejected (401)
-	code, _ := doReq(stdhttp.MethodGet, "/profile-routes", nil, false)
+	code, _, _ := doReq(stdhttp.MethodGet, "/profile-routes", nil, false)
 	require.Equal(t, stdhttp.StatusUnauthorized, code)
 
 	// 2. PUT /profile-routes/{profile_id} (GPM style)
-	code, _ = doReq(stdhttp.MethodPut, "/profile-routes/gpm-prof-01", map[string]string{"proxy": "SLOT_01_GROUP"}, true)
+	code, _, _ = doReq(stdhttp.MethodPut, "/profile-routes/gpm-prof-01", map[string]string{"proxy": "SLOT_01_GROUP"}, true)
 	require.Equal(t, stdhttp.StatusOK, code)
 
 	// 3. PUT /profile-routes with full Windows path (Auto Click style)
-	code, _ = doReq(stdhttp.MethodPut, "/profile-routes", map[string]string{
+	code, _, _ = doReq(stdhttp.MethodPut, "/profile-routes", map[string]string{
 		"profile": `E:\python_code\auto_click\runtime\sessions\job_99\profile`,
 		"proxy":   "SLOT_02_GROUP",
 	}, true)
 	require.Equal(t, stdhttp.StatusOK, code)
 
 	// 4. Unknown proxy name must fail closed with 400 Bad Request
-	code, _ = doReq(stdhttp.MethodPut, "/profile-routes/bad-prof", map[string]string{"proxy": "NON_EXISTENT_SLOT"}, true)
+	code, _, _ = doReq(stdhttp.MethodPut, "/profile-routes/bad-prof", map[string]string{"proxy": "NON_EXISTENT_SLOT"}, true)
 	require.Equal(t, stdhttp.StatusBadRequest, code)
 
 	// 5. GET /profile-routes returns both entries
-	code, rawBody := doReq(stdhttp.MethodGet, "/profile-routes", nil, true)
+	code, _, rawBody := doReq(stdhttp.MethodGet, "/profile-routes", nil, true)
 	require.Equal(t, stdhttp.StatusOK, code)
 	var listResp struct {
 		Routes map[string]string `json:"routes"`
@@ -139,12 +169,83 @@ func TestProfileRoutesAPIAndDynamicRuleMatching(t *testing.T) {
 	matched, _ = failClosedRule.Match(sysMeta, C.RuleMatchHelper{})
 	require.False(t, matched)
 
-	// 7. DELETE /profile-routes/gpm-prof-01 and DELETE /profile-routes?all=true
-	code, _ = doReq(stdhttp.MethodDelete, "/profile-routes/gpm-prof-01", nil, true)
-	require.Equal(t, stdhttp.StatusNoContent, code)
-	require.Equal(t, 1, process.DefaultProfileRoutes.Count())
+	// 7. Verify active TCP Keep-Alive / UDP QUIC connection isolation & immediate cutoff on PUT switch and DELETE
+	trGPM1 := newStubProfileTracker("gpm-prof-01", `E:\GPM\gpm-prof-01`)
+	trGPM2 := newStubProfileTracker("gpm-prof-02", `E:\GPM\gpm-prof-02`)
+	trPreReg := newStubProfileTracker("gpm-prereg-03", `E:\GPM\gpm-prereg-03`)
+	trJobA := newStubProfileTracker("profile", `E:\python_code\auto_click\runtime\sessions\job_99\profile`)
+	trJobB := newStubProfileTracker("profile", `E:\python_code\auto_click\runtime\sessions\job_100\profile`)
+	trSystem := newStubProfileTracker("", "")
+	for _, tr := range []*stubProfileTracker{trGPM1, trGPM2, trPreReg, trJobA, trJobB, trSystem} {
+		statistic.DefaultManager.Join(tr)
+		defer statistic.DefaultManager.Leave(tr)
+	}
 
-	code, _ = doReq(stdhttp.MethodDelete, "/profile-routes?all=true", nil, true)
+	// 7a. Idempotent PUT with the SAME proxy must NOT close active connections
+	code, _, rawBody = doReq(stdhttp.MethodPut, "/profile-routes/gpm-prof-01", map[string]string{"proxy": "SLOT_01_GROUP"}, true)
 	require.Equal(t, stdhttp.StatusOK, code)
+	var putResp struct {
+		ClosedConnections int `json:"closedConnections"`
+	}
+	require.NoError(t, json.Unmarshal(rawBody, &putResp))
+	require.Equal(t, 0, putResp.ClosedConnections)
+	require.False(t, trGPM1.closed.Load())
+
+	// 7a2. First-time PUT (!existed) closes any stale pre-registration connections for that profile only
+	code, _, rawBody = doReq(stdhttp.MethodPut, "/profile-routes/gpm-prereg-03", map[string]string{"proxy": "SLOT_01_GROUP"}, true)
+	require.Equal(t, stdhttp.StatusOK, code)
+	require.NoError(t, json.Unmarshal(rawBody, &putResp))
+	require.Equal(t, 1, putResp.ClosedConnections)
+	require.True(t, trPreReg.closed.Load(), "stale pre-registration connection must be closed on first PUT")
+	require.False(t, trGPM1.closed.Load())
+
+	// 7a3. Explicit close_connections=true on same proxy forces cutoff (useful when rotating IP behind same group)
+	trPreReg2 := newStubProfileTracker("gpm-prereg-03", `E:\GPM\gpm-prereg-03`)
+	statistic.DefaultManager.Join(trPreReg2)
+	defer statistic.DefaultManager.Leave(trPreReg2)
+	code, _, rawBody = doReq(stdhttp.MethodPut, "/profile-routes/gpm-prereg-03", map[string]any{
+		"proxy":             "SLOT_01_GROUP",
+		"close_connections": true,
+	}, true)
+	require.Equal(t, stdhttp.StatusOK, code)
+	require.NoError(t, json.Unmarshal(rawBody, &putResp))
+	require.Equal(t, 1, putResp.ClosedConnections)
+	require.True(t, trPreReg2.closed.Load(), "close_connections=true must force-close active connections even on same proxy")
+
+	// 7b. PUT switching gpm-prof-01 from SLOT_01_GROUP -> SLOT_02_GROUP closes ONLY trGPM1
+	code, _, rawBody = doReq(stdhttp.MethodPut, "/profile-routes/gpm-prof-01", map[string]string{"proxy": "SLOT_02_GROUP"}, true)
+	require.Equal(t, stdhttp.StatusOK, code)
+	require.NoError(t, json.Unmarshal(rawBody, &putResp))
+	require.Equal(t, 1, putResp.ClosedConnections)
+	require.True(t, trGPM1.closed.Load(), "switched profile active connection must be closed immediately")
+	require.False(t, trGPM2.closed.Load(), "unrelated GPM profile must stay open")
+	require.False(t, trJobA.closed.Load(), "unrelated Auto Click job_99 must stay open")
+	require.False(t, trJobB.closed.Load(), "unrelated Auto Click job_100 must stay open")
+	require.False(t, trSystem.closed.Load(), "system OS connection must stay open")
+
+	// 7c. DELETE full path job_99\profile closes ONLY trJobA, NOT trJobB (same basename "profile"!)
+	code, hdr, _ := doReq(stdhttp.MethodDelete, "/profile-routes", map[string]string{
+		"profile": `E:\python_code\auto_click\runtime\sessions\job_99\profile`,
+	}, true)
+	require.Equal(t, stdhttp.StatusNoContent, code)
+	require.Equal(t, "1", hdr.Get("X-Closed-Connections"))
+	require.True(t, trJobA.closed.Load(), "deleted full-path profile connection must be closed")
+	require.False(t, trJobB.closed.Load(), "sibling session with same basename 'profile' must NOT be closed")
+	require.False(t, trGPM2.closed.Load())
+	require.False(t, trSystem.closed.Load())
+
+	// 7d. DELETE /profile-routes?all=true closes all remaining profile connections, NEVER touching trSystem!
+	code, _, rawBody = doReq(stdhttp.MethodDelete, "/profile-routes?all=true", nil, true)
+	require.Equal(t, stdhttp.StatusOK, code)
+	var clrResp struct {
+		Cleared           int `json:"cleared"`
+		ClosedConnections int `json:"closedConnections"`
+	}
+	require.NoError(t, json.Unmarshal(rawBody, &clrResp))
+	require.Equal(t, 2, clrResp.Cleared)
+	require.Equal(t, 2, clrResp.ClosedConnections)
+	require.True(t, trGPM2.closed.Load())
+	require.True(t, trJobB.closed.Load())
+	require.False(t, trSystem.closed.Load(), "DELETE ?all=true must NEVER close non-profile OS connections")
 	require.Equal(t, 0, process.DefaultProfileRoutes.Count())
 }

@@ -6,7 +6,7 @@ on:
       version:
         description: "Version string embedded in binary"
         required: false
-        default: "v1.19.35-custom-profile-r2"
+        default: "v1.19.35-custom-profile-r3"
       goamd64:
         description: "GOAMD64 microarchitecture level (v1 = universal Intel/AMD x64, v3 = AVX2)"
         required: false
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build-windows-amd64:
-    name: Build Windows AMD64 Universal x64 (v1.19.35-custom-profile-r2)
+    name: Build Windows AMD64 Universal x64 (v1.19.35-custom-profile-r3)
     runs-on: windows-latest
     defaults:
       run:
@@ -80,7 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          VERSION="${{ github.event.inputs.version || 'v1.19.35-custom-profile-r2' }}"
+          VERSION="${{ github.event.inputs.version || 'v1.19.35-custom-profile-r3' }}"
           BUILDTIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           LDFLAGS="-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' -w -s -buildid="
           echo "Building Mihomo ${VERSION} (GOAMD64=${GOAMD64}, ${BUILDTIME})..."

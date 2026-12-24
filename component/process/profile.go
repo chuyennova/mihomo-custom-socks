@@ -276,22 +276,52 @@ func NewProfileRouteStore() *ProfileRouteStore {
 }
 
 func (s *ProfileRouteStore) Set(profileKey string, proxyName string) error {
+	_, _, err := s.SetWithPrevious(profileKey, proxyName)
+	return err
+}
+
+// SetWithPrevious atomically sets profileKey -> proxyName and returns the prior proxy mapping if any.
+func (s *ProfileRouteStore) SetWithPrevious(profileKey string, proxyName string) (prevProxy string, existed bool, err error) {
 	norm := NormalizeProfileKey(profileKey)
 	if norm == "" {
-		return errors.New("profile key must not be empty")
+		return "", false, errors.New("profile key must not be empty")
 	}
 	proxy := strings.TrimSpace(proxyName)
 	if proxy == "" {
-		return errors.New("proxy name must not be empty")
+		return "", false, errors.New("proxy name must not be empty")
 	}
 
 	s.mu.Lock()
+	if prev, ok := s.entries[norm]; ok {
+		prevProxy = prev.proxy
+		existed = true
+	}
 	s.entries[norm] = profileRouteEntry{
 		rawKey: strings.TrimSpace(profileKey),
 		proxy:  proxy,
 	}
 	s.mu.Unlock()
-	return nil
+	return prevProxy, existed, nil
+}
+
+// ProfileMatchesKey reports whether an active connection's (connProfilePath, connProfileID)
+// belongs to profileKey. Full-path keys (containing a slash) match strictly against connProfilePath
+// so sibling sessions sharing the same basename (e.g. "...\sessions\job_A\profile" vs "job_B\profile")
+// never collide when closing active connections.
+func ProfileMatchesKey(profileKey string, connProfilePath string, connProfileID string) bool {
+	targetNorm := NormalizeProfileKey(profileKey)
+	if targetNorm == "" {
+		return false
+	}
+	pathNorm := NormalizeProfileKey(connProfilePath)
+	idNorm := NormalizeProfileKey(connProfileID)
+	if pathNorm == "" && idNorm == "" {
+		return false
+	}
+	if strings.Contains(targetNorm, "/") {
+		return pathNorm == targetNorm
+	}
+	return idNorm == targetNorm || pathNorm == targetNorm
 }
 
 func (s *ProfileRouteStore) Delete(profileKey string) bool {

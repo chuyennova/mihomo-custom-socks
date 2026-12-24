@@ -160,3 +160,35 @@ func TestProfileRouteStoreConcurrentStress(t *testing.T) {
 	store.Clear()
 	require.Equal(t, 0, store.Count())
 }
+
+func TestProfileMatchesKeyAndSetWithPrevious(t *testing.T) {
+	// Full-path key matches strictly against connProfilePath (case & slash insensitive)
+	require.True(t, ProfileMatchesKey(
+		`E:\python_code\auto_click\runtime\sessions\job_99\profile\`,
+		`e:/python_code/auto_click/runtime/sessions/job_99/profile`,
+		"profile",
+	))
+	// Full-path key must NEVER match sibling session sharing basename "profile"
+	require.False(t, ProfileMatchesKey(
+		`E:\python_code\auto_click\runtime\sessions\job_99\profile`,
+		`E:\python_code\auto_click\runtime\sessions\job_100\profile`,
+		"profile",
+	))
+	// Short profile ID matches GPM-style folder basename
+	require.True(t, ProfileMatchesKey("gpm-prof-01", `E:\GPM\GPM-PROF-01`, "GPM-PROF-01"))
+	// Empty / non-profile system connection never matches
+	require.False(t, ProfileMatchesKey("gpm-prof-01", "", ""))
+	require.False(t, ProfileMatchesKey("", `E:\GPM\gpm-prof-01`, "gpm-prof-01"))
+
+	// SetWithPrevious returns previous proxy accurately
+	store := NewProfileRouteStore()
+	prev, existed, err := store.SetWithPrevious("gpm-prof-01", "SLOT_01")
+	require.NoError(t, err)
+	require.False(t, existed)
+	require.Equal(t, "", prev)
+
+	prev, existed, err = store.SetWithPrevious("GPM-PROF-01", "SLOT_02")
+	require.NoError(t, err)
+	require.True(t, existed)
+	require.Equal(t, "SLOT_01", prev)
+}
