@@ -1,4 +1,4 @@
-package config
+package config_test
 
 import (
 	"context"
@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
+	_ "github.com/metacubex/mihomo/hub/executor"
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -47,7 +49,7 @@ rules:
   - PROCESS-NAME,firefox.exe,REJECT
   - MATCH,DIRECT
 `)
-	cfg, err := Parse(yamlCfg)
+	cfg, err := config.Parse(yamlCfg)
 	require.NoError(t, err)
 	require.Len(t, cfg.Rules, 8)
 	require.Equal(t, C.ProcessProfileMap, cfg.Rules[1].RuleType())
